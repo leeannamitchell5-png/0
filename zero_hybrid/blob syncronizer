@@ -1,0 +1,382 @@
+"""
+BLOB SYNCHRONIZATION SYSTEM v1.0
+- Captures dual screenshots (mask + capture window) every 0.25s
+- Aligns and overlays them for blob confirmation
+- Only qualified "in-sync" blobs become radar targets
+- Assigns fish class based on combined shape/size analysis
+"""
+
+import cv2
+import numpy as np
+import mss
+import time
+from collections import deque
+from typing import List, Tuple, Dict
+
+# ===========================
+# DUAL SCREENSHOT CAPTURE
+# ===========================
+class DualScreenshotCapture:
+    """Capture both mask and raw screen simultaneously for blob sync verification"""
+    
+    def __init__(self, region: Dict, capture_interval=0.25):
+        self.region = region
+        self.capture_interval = capture_interval
+        self.last_capture_time = time.time()
+        self.sct = mss.mss()
+        self.screenshot_history = deque(maxlen=10)
+        self.mask_history = deque(maxlen=10)
+        
+    def capture_dual_screenshots(self, frame: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Capture current frame and motion mask simultaneously
+        Returns: (current_frame, motion_mask)
+        """
+        current_time = time.time()
+        
+        # Only capture every N milliseconds
+        if current_time - self.last_capture_time < self.capture_interval:
+            return None, None
+        
+        # Capture raw screen
+        screenshot = np.array(self.sct.grab(self.region))
+        screen_frame = cv2.cvtColor(screenshot, cv2.COLOR_BGRA2BGR)
+        
+        # Motion mask (will be provided by motion detector)
+        # For now, return the frame and a placeholder
+        self.screenshot_history.append(screen_frame)
+        
+        self.last_capture_time = current_time
+        return screen_frame
+    
+    def get_history(self) -> deque:
+        """Get capture history for analysis"""
+        return self.screenshot_history
+
+
+# ===========================
+# BLOB ALIGNMENT ENGINE
+# ===========================
+class BlobAlignmentEngine:
+    """Align mask and screen captures using feature matching and registration"""
+    
+    def __init__(self, alignment_method='ORB'):
+        self.alignment_method = alignment_method
+        if alignment_method == 'ORB':
+            self.detector = cv2.ORB_create(nfeatures=500)
+        elif alignment_method == 'SIFT':
+            self.detector = cv2.SIFT_create()
+        self.bf_matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+        self.alignment_history = deque(maxlen=100)
+        
+    def detect_features(self, frame: np.ndarray) -> Tuple[List, np.ndarray]:
+        """Detect keypoints and descriptors in frame"""
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        kp, des = self.detector.detectAndCompute(gray, None)
+        return kp, des
+    
+    def align_frames(self, mask_frame: np.ndarray, screen_frame: np.ndarray) -> Dict:
+        """
+        Align mask frame to screen frame using feature matching
+        Returns: alignment_data with transformation matrix and confidence
+        """
+        kp1, des1 = self.detect_features(mask_frame)
+        kp2, des2 = self.detect_features(screen_frame)
+        
+        if des1 is None or des2 is None:
+            return {'aligned': False, 'confidence': 0.0}
+        
+        # Match features
+        matches = self.bf_matcher.match(des1, des2)
+        matches = sorted(matches, key=lambda x: x.distance)
+        
+        if len(matches) < 4:
+            return {'aligned': False, 'confidence': 0.0}
+        
+        # Calculate homography
+        src_pts = np.float32([kp1[m.queryIdx].pt for m in matches[:20]]).reshape(-1, 1, 2)
+        dst_pts = np.float32([kp2[m.trainIdx].pt for m in matches[:20]]).reshape(-1, 1, 2)
+        
+        H, mask_h = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, 5.0)
+        
+        if H is None:
+            return {'aligned': False, 'confidence': 0.0}
+        
+        # Warp mask to align with screen
+        h, w = mask_frame.shape[:2]
+        aligned_mask = cv2.warpPerspective(mask_frame, H, (w, h))
+        
+        # Calculate alignment confidence
+        match_ratio = len(matches) / max(len(kp1), len(kp2), 1)
+        confidence = min(1.0, match_ratio * 2.0)  # Scale up to 0-1
+        
+        self.alignment_history.append({
+            'timestamp': time.time(),
+            'confidence': confidence,
+            'match_count': len(matches)
+        })
+        
+        return {
+            'aligned': True,
+            'confidence': confidence,
+            'aligned_mask': aligned_mask,
+            'homography': H,
+            'match_count': len(matches)
+        }
+
+
+# ===========================
+# BLOB SYNC VERIFIER
+# ===========================
+class BlobSyncVerifier:
+    """Verify blobs present in both mask and screen, in motion sync"""
+    
+    def __init__(self, motion_threshold=50, sync_tolerance_pixels=15):
+        self.motion_threshold = motion_threshold
+        self.sync_tolerance = sync_tolerance_pixels
+        self.sync_log = deque(maxlen=500)
+        self.qualified_blobs = deque(maxlen=100)
+        
+    def extract_blob_centroids(self, frame: np.ndarray, threshold=127) -> List[Tuple[int, int]]:
+        """
+        Extract blob centroids from binary frame
+        Returns: list of (x, y) centroids
+        """
+        _, binary = cv2.threshold(frame, threshold, 255, cv2.THRESH_BINARY)
+        
+        contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        
+        centroids = []
+        for c in contours:
+            x, y, w, h = cv2.boundingRect(c)
+            area = w * h
+            
+            if area > 20:  # Minimum blob size
+                cx = x + w // 2
+                cy = y + h // 2
+                centroids.append((cx, cy, w, h, area))
+        
+        return centroids
+    
+    def match_blobs(self, mask_blobs: List, screen_blobs: List) -> List[Dict]:
+        """
+        Match blobs between mask and screen frames
+        Returns: list of synchronized blobs
+        """
+        synchronized = []
+        
+        for mb_cx, mb_cy, mb_w, mb_h, mb_area in mask_blobs:
+            # Find nearest blob in screen frame
+            best_match = None
+            best_dist = float('inf')
+            
+            for sb_cx, sb_cy, sb_w, sb_h, sb_area in screen_blobs:
+                dist = np.sqrt((mb_cx - sb_cx)**2 + (mb_cy - sb_cy)**2)
+                
+                if dist < best_dist and dist <= self.sync_tolerance:
+                    best_match = (sb_cx, sb_cy, sb_w, sb_h, sb_area)
+                    best_dist = dist
+            
+            if best_match:
+                # Blob synchronized
+                sb_cx, sb_cy, sb_w, sb_h, sb_area = best_match
+                
+                sync_blob = {
+                    'mask_center': (mb_cx, mb_cy),
+                    'screen_center': (sb_cx, sb_cy),
+                    'mask_size': (mb_w, mb_h),
+                    'screen_size': (sb_w, sb_h),
+                    'mask_area': mb_area,
+                    'screen_area': sb_area,
+                    'avg_area': (mb_area + sb_area) / 2.0,
+                    'sync_distance': best_dist,
+                    'sync_confidence': 1.0 - (best_dist / self.sync_tolerance),
+                    'timestamp': time.time()
+                }
+                
+                synchronized.append(sync_blob)
+                self.sync_log.append(sync_blob)
+        
+        return synchronized
+    
+    def verify_motion_sync(self, blob: Dict, motion_mask: np.ndarray) -> bool:
+        """
+        Verify blob is in motion region (truly moving)
+        Returns: True if blob center is in motion area
+        """
+        cy, cx = blob['screen_center']
+        
+        if motion_mask is None or motion_mask.size == 0:
+            return True
+        
+        try:
+            if cy < motion_mask.shape[0] and cx < motion_mask.shape[1]:
+                return motion_mask[cy, cx] > self.motion_threshold
+        except:
+            pass
+        
+        return False
+    
+    def get_qualified_blobs(self, synchronized_blobs: List, motion_mask: np.ndarray) -> List[Dict]:
+        """
+        Filter blobs that are truly synchronized AND in motion
+        Returns: qualified blobs eligible for radar targeting
+        """
+        qualified = []
+        
+        for blob in synchronized_blobs:
+            # Must be in motion
+            if self.verify_motion_sync(blob, motion_mask):
+                qualified.append(blob)
+                self.qualified_blobs.append(blob)
+        
+        return qualified
+
+
+# ===========================
+# SHAPE-BASED CLASS ASSIGNMENT
+# ===========================
+class ShapeBasedClassAssigner:
+    """Assign fish class using overlaid screenshot analysis of shape + size"""
+    
+    def __init__(self):
+        self.class_patterns = {
+            0: {'size_range': (20, 100), 'aspect_min': 0.5, 'aspect_max': 2.5},      # Tiny
+            1: {'size_range': (100, 300), 'aspect_min': 0.4, 'aspect_max': 3.0},     # Small
+            2: {'size_range': (300, 600), 'aspect_min': 0.4, 'aspect_max': 3.0},     # Medium
+            3: {'size_range': (600, 1200), 'aspect_min': 0.3, 'aspect_max': 3.5},    # Large
+            4: {'size_range': (1200, 2500), 'aspect_min': 0.3, 'aspect_max': 4.0},   # Huge
+            5: {'size_range': (2500, 50000), 'aspect_min': 0.2, 'aspect_max': 5.0},  # Boss
+        }
+        self.shape_variance_log = deque(maxlen=100)
+        
+    def calculate_shape_metrics(self, blob: Dict) -> Dict:
+        """
+        Calculate shape metrics from overlaid blob data
+        Returns: metrics for class determination
+        """
+        avg_area = blob['avg_area']
+        screen_w, screen_h = blob['screen_size']
+        
+        # Aspect ratio
+        aspect = screen_w / max(screen_h, 1)
+        
+        # Size ratio variance (how different are mask vs screen measurements)
+        mask_area = blob['mask_area']
+        screen_area = blob['screen_area']
+        area_ratio = min(mask_area, screen_area) / max(mask_area, screen_area, 1)
+        area_variance = 1.0 - area_ratio  # 0 = perfect sync, 1 = completely different
+        
+        # Circularity (how round the blob is)
+        perimeter_estimate = 2 * (screen_w + screen_h)
+        circularity = 4 * np.pi * avg_area / (perimeter_estimate ** 2 + 0.001)
+        
+        return {
+            'area': avg_area,
+            'aspect_ratio': aspect,
+            'area_variance': area_variance,
+            'circularity': circularity
+        }
+    
+    def assign_class(self, blob: Dict) -> int:
+        """
+        Assign fish class based on combined shape/size analysis
+        Returns: class_id (0-5)
+        """
+        metrics = self.calculate_shape_metrics(blob)
+        avg_area = metrics['area']
+        aspect = metrics['aspect_ratio']
+        
+        # Find best matching class
+        best_class = 0
+        best_fit = 0
+        
+        for class_id, pattern in self.class_patterns.items():
+            size_min, size_max = pattern['size_range']
+            
+            # Check size fit
+            if size_min <= avg_area <= size_max:
+                # Check aspect fit
+                if pattern['aspect_min'] <= aspect <= pattern['aspect_max']:
+                    # Good fit
+                    size_fit = 1.0 - abs(avg_area - (size_min + size_max) / 2) / ((size_max - size_min) / 2)
+                    aspect_fit = 1.0 - abs(aspect - 1.5) / 2.0
+                    fit_score = (size_fit + aspect_fit) / 2.0
+                    
+                    if fit_score > best_fit:
+                        best_fit = fit_score
+                        best_class = class_id
+        
+        self.shape_variance_log.append({
+            'assigned_class': best_class,
+            'area': avg_area,
+            'aspect': aspect,
+            'fit_score': best_fit,
+            'timestamp': time.time()
+        })
+        
+        return best_class
+
+
+# ===========================
+# INTEGRATED BLOB SYNC SYSTEM
+# ===========================
+class BlobSynchronizationSystem:
+    """Master system for dual screenshot alignment and blob synchronization"""
+    
+    def __init__(self, region: Dict):
+        self.region = region
+        self.dual_capture = DualScreenshotCapture(region, capture_interval=0.25)
+        self.alignment = BlobAlignmentEngine(alignment_method='ORB')
+        self.verifier = BlobSyncVerifier(sync_tolerance_pixels=15)
+        self.class_assigner = ShapeBasedClassAssigner()
+        self.last_update = time.time()
+        
+    def process_frame(self, current_frame: np.ndarray, motion_mask: np.ndarray) -> Dict:
+        """
+        Main processing pipeline: capture, align, sync, classify
+        Returns: qualified blobs with assigned classes
+        """
+        result = {
+            'qualified_blobs': [],
+            'alignment_quality': 0.0,
+            'blob_count': 0,
+            'processed': False
+        }
+        
+        # Check if we should capture
+        if time.time() - self.last_update < 0.25:
+            return result
+        
+        try:
+            # Step 1: Extract blob centroids from mask
+            mask_blobs = self.verifier.extract_blob_centroids(motion_mask)
+            
+            # Step 2: Extract blob centroids from current frame (thresholded)
+            gray = cv2.cvtColor(current_frame, cv2.COLOR_BGR2GRAY)
+            screen_blobs = self.verifier.extract_blob_centroids(gray, threshold=100)
+            
+            # Step 3: Match blobs between mask and screen
+            synchronized_blobs = self.verifier.match_blobs(mask_blobs, screen_blobs)
+            
+            # Step 4: Verify motion sync
+            qualified_blobs = self.verifier.get_qualified_blobs(synchronized_blobs, motion_mask)
+            
+            # Step 5: Assign classes based on shape
+            classified_blobs = []
+            for blob in qualified_blobs:
+                assigned_class = self.class_assigner.assign_class(blob)
+                blob['assigned_class'] = assigned_class
+                classified_blobs.append(blob)
+            
+            result['qualified_blobs'] = classified_blobs
+            result['alignment_quality'] = np.mean([b['sync_confidence'] for b in qualified_blobs]) if qualified_blobs else 0.0
+            result['blob_count'] = len(classified_blobs)
+            result['processed'] = True
+            
+            self.last_update = time.time()
+            
+        except Exception as e:
+            print(f"⚠️ Blob sync error: {e}")
+        
+        return result

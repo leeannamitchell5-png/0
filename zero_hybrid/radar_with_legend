@@ -1,0 +1,167 @@
+"""
+RADAR WITH LEGEND - v7.0
+Live radar display with 10-class legend and sync status indicators
+"""
+
+import cv2
+import numpy as np
+from typing import List, Dict, Tuple
+
+# ===========================
+# RADAR WITH LEGEND
+# ===========================
+class RadarWithLegend:
+    """Radar display with integrated legend showing all 10 classes"""
+    
+    def __init__(self, radar_width: int = 400, radar_height: int = 400, legend_width: int = 190):
+        self.radar_width = radar_width
+        self.radar_height = radar_height
+        self.legend_width = legend_width
+        self.composite_width = radar_width + legend_width
+        self.composite_height = radar_height
+        
+        # Class colors (BGR format for OpenCV)
+        self.class_colors = {
+            0: (0, 255, 0),        # Tiny - Bright Green
+            1: (50, 255, 0),       # Very Small - Yellow-Green
+            2: (100, 255, 0),      # Small - Yellow
+            3: (150, 255, 0),      # Small-Medium - Light Green
+            4: (0, 255, 255),      # Medium - Cyan
+            5: (0, 200, 255),      # Medium-Large - Orange
+            6: (0, 128, 255),      # Large - Dark Orange
+            7: (0, 100, 200),      # Very Large - Red-Orange
+            8: (0, 0, 255),        # Huge - Red
+            9: (255, 0, 0)         # Colossal - Blue
+        }
+        
+        self.class_names = {
+            0: 'Tiny',
+            1: 'V.Small',
+            2: 'Small',
+            3: 'Sm-Med',
+            4: 'Medium',
+            5: 'Med-Lg',
+            6: 'Large',
+            7: 'V.Large',
+            8: 'Huge',
+            9: 'Colossal'
+        }
+    
+    def create_legend(self) -> np.ndarray:
+        """Create legend showing all 10 classes and sync status"""
+        legend = np.zeros((self.radar_height, self.legend_width, 3), dtype=np.uint8)
+        legend[:] = (30, 30, 30)  # Dark gray background
+        
+        y_offset = 20
+        x_offset = 10
+        
+        # Title
+        cv2.putText(legend, "CLASS LEGEND", (x_offset, y_offset),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        y_offset += 25
+        
+        # Class entries
+        for class_id in range(10):
+            color = self.class_colors[class_id]
+            name = self.class_names[class_id]
+            
+            # Color box
+            cv2.rectangle(legend, (x_offset, y_offset - 8), (x_offset + 12, y_offset + 4), color, -1)
+            
+            # Text
+            cv2.putText(legend, f"{class_id}: {name}", (x_offset + 18, y_offset),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 255, 255), 1)
+            y_offset += 18
+        
+        # Separator
+        cv2.line(legend, (x_offset, y_offset), (self.legend_width - x_offset, y_offset),
+                 (100, 100, 100), 1)
+        y_offset += 12
+        
+        # Sync status
+        cv2.putText(legend, "SYNC STATUS", (x_offset, y_offset),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        y_offset += 18
+        
+        # Sync indicators
+        indicators = [
+            ('✅ Verified', (0, 255, 0)),
+            ('⏳ Pending', (0, 255, 255)),
+            ('❌ Failed', (0, 0, 255))
+        ]
+        
+        for indicator, color in indicators:
+            cv2.circle(legend, (x_offset + 5, y_offset - 4), 4, color, -1)
+            cv2.putText(legend, indicator, (x_offset + 15, y_offset),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 255, 255), 1)
+            y_offset += 15
+        
+        return legend
+    
+    def draw_radar(self, fishes: List[Dict], frame_w: int, frame_h: int) -> np.ndarray:
+        """Draw radar with all fish positions and classes"""
+        radar = np.zeros((self.radar_height, self.radar_width, 3), dtype=np.uint8)
+        radar[:] = (20, 20, 20)  # Very dark background
+        
+        # Draw grid
+        grid_spacing = 50
+        for x in range(0, self.radar_width, grid_spacing):
+            cv2.line(radar, (x, 0), (x, self.radar_height), (50, 50, 50), 1)
+        for y in range(0, self.radar_height, grid_spacing):
+            cv2.line(radar, (0, y), (self.radar_width, y), (50, 50, 50), 1)
+        
+        # Draw fish
+        for fish in fishes:
+            if 'x' not in fish or 'y' not in fish:
+                continue
+            
+            # Map fish position to radar
+            rx = int((fish['x'] / max(frame_w, 1)) * self.radar_width)
+            ry = int((fish['y'] / max(frame_h, 1)) * self.radar_height)
+            
+            # Get class info
+            class_id = fish.get('class_id', 0)
+            class_id = min(max(0, class_id), 9)
+            color = self.class_colors[class_id]
+            
+            # Sync quality determines dot size
+            sync_quality = fish.get('sync_quality', 0.5)
+            radius = max(2, int(3 + sync_quality * 5))
+            
+            # Draw dot
+            cv2.circle(radar, (rx, ry), radius, color, -1)
+            
+            # Draw sync status indicator
+            verified = fish.get('verified', False)
+            if verified:
+                # Green border for verified
+                cv2.circle(radar, (rx, ry), radius + 1, (0, 255, 0), 1)
+            else:
+                # Red border for unverified
+                cv2.circle(radar, (rx, ry), radius + 1, (0, 0, 255), 1)
+        
+        # Draw border
+        cv2.rectangle(radar, (0, 0), (self.radar_width - 1, self.radar_height - 1),
+                      (200, 200, 200), 2)
+        
+        # Add info panel at bottom
+        info_y = self.radar_height - 20
+        cv2.putText(radar, f"Targets: {len(fishes)}", (10, info_y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 0), 1)
+        
+        return radar
+    
+    def composite_overlay(self, radar: np.ndarray, fishes: List[Dict]) -> np.ndarray:
+        """Combine radar and legend into single display"""
+        legend = self.create_legend()
+        
+        # Side-by-side composition
+        composite = np.hstack([radar, legend])
+        
+        return composite
+    
+    def create_display(self, fishes: List[Dict], frame_w: int, frame_h: int) -> np.ndarray:
+        """Create complete radar+legend display"""
+        radar = self.draw_radar(fishes, frame_w, frame_h)
+        composite = self.composite_overlay(radar, fishes)
+        return composite
